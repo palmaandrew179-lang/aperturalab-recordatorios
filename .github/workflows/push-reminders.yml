@@ -1,0 +1,33 @@
+name: AperturaLab Push Reminders
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      force_send:
+        description: 'Ignorar ventana horaria para probar envío inmediato (1 = sí, 0 = no)'
+        required: false
+        default: '0'
+
+jobs:
+  send-reminders:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install firebase-admin
+        run: npm install --no-save firebase-admin
+
+      - name: Dispatch scheduled FCM push notifications
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          APP_URL: 'https://aperturalab-ajedrez.web.app/'
+          FORCE_SEND: ${{ github.event.inputs.force_send || '0' }}
+        run: node scripts/send-reminders.mjs
