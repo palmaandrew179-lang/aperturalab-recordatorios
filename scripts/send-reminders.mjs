@@ -1,12 +1,3 @@
-/**
- * AperturaLab — Free Background Push Reminder Dispatcher (Option B: GitHub Actions Cron + FCM)
- *
- * Runs every 15 minutes via `.github/workflows/push-reminders.yml` (100% free, no Blaze plan).
- * Requires env var `FIREBASE_SERVICE_ACCOUNT` containing the Firebase Admin JSON credentials.
- * Optional env vars:
- *   - FORCE_SEND=1  (ignore time window & already-sent check to test delivery immediately)
- *   - DRY_RUN=1     (evaluate matching users without sending FCM pushes)
- */
 import admin from 'firebase-admin';
 
 const APP_URL = process.env.APP_URL || 'https://aperturalab-ajedrez.web.app/';
@@ -62,14 +53,10 @@ function getLocalParts(date, timezone) {
 
 function initFirebaseAdmin() {
   const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
-  if (!raw) {
-    throw new Error('Falta la variable de entorno FIREBASE_SERVICE_ACCOUNT.');
-  }
+  if (!raw) throw new Error('Falta la variable de entorno FIREBASE_SERVICE_ACCOUNT.');
   const serviceAccount = JSON.parse(raw);
   if (!admin.apps.length) {
-    admin.initializeApp({
-      credential: admin.credential.cert(serviceAccount),
-    });
+    admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
   }
   return { db: admin.firestore(), messaging: admin.messaging() };
 }
@@ -77,7 +64,6 @@ function initFirebaseAdmin() {
 async function main() {
   const { db, messaging } = initFirebaseAdmin();
   const now = new Date();
-
   const userRefs = await db.collection('users').listDocuments();
   console.log(`[AperturaLab Push] Revisando ${userRefs.length} usuario(s) a las ${now.toISOString()}...`);
 
@@ -149,25 +135,57 @@ async function main() {
       continue;
     }
 
-    const progSnap = await userRef.collection('progress').get();
+    const [progSnap, repsSnap] = await Promise.all([
+      userRef.collection('progress').get(),
+      userRef.collection('repertoires').get(),
+    ]);
+
+    const repNameById = new Map();
+    let activeRepName = '';
+    let latestRepUpdated = -1;
+    repsSnap.forEach((docSnap) => {
+      const r = docSnap.data();
+      const name = typeof r?.name === 'string' ? r.name.trim() : '';
+      if (name) {
+        repNameById.set(docSnap.id, name);
+        const upd = Number(r?.updatedAt || 0);
+        if (upd >= latestRepUpdated) {
+          latestRepUpdated = upd;
+          activeRepName = name;
+        }
+      }
+    });
+
     let hasMistakesGate = false;
+    let mistakesRepName = '';
+    let pendingMistakesCount = 0;
     progSnap.forEach((docSnap) => {
       const p = docSnap.data();
       if (p?.gateState?.mistakesGateActive) {
         hasMistakesGate = true;
+        mistakesRepName = repNameById.get(docSnap.id) || mistakesRepName;
+      }
+      if (p?.cards && typeof p.cards === 'object') {
+        for (const card of Object.values(p.cards)) {
+          if (card && card.needsFix === true) pendingMistakesCount++;
+        }
       }
     });
 
     const streak = Number(stats?.currentStreak || 0);
-    let title = 'AperturaLab — Hora de entrenar';
-    let body = `Es tu sesión de las ${schedule.time}. Domina una nueva línea en tu repertorio.`;
+    const dailyGoal = Math.max(5, Number(stats?.dailyGoal || 20));
+    const repPrefix = activeRepName ? `${activeRepName} · ` : '';
+
+    let title = `${repPrefix}Sesión de las ${schedule.time}`;
+    let body = `Hoy toca sesión de aperturas (~${dailyGoal} jugadas). Domina una nueva línea.`;
 
     if (hasMistakesGate) {
-      title = 'AperturaLab — Reforzar Fallos';
-      body = 'Tienes fallos pendientes por limpiar. Resuélvelos en 3 min para desbloquear nuevas líneas.';
+      const targetName = mistakesRepName || activeRepName;
+      title = targetName ? `Reforzar Fallos · ${targetName}` : 'Reforzar Fallos pendientes';
+      body = `Corrige ${pendingMistakesCount || 'tus'} jugadas falladas en 3 min y desbloquea nuevas líneas.`;
     } else if (streak >= 2) {
-      title = `AperturaLab — Racha de ${streak} días`;
-      body = `Tu sesión de las ${schedule.time} te espera. Mantén viva tu racha de aperturas.`;
+      title = `${repPrefix}Racha de ${streak} días`;
+      body = `Hoy toca sesión de aperturas (~${dailyGoal} jugadas). Mantén viva tu racha.`;
     }
 
     if (DRY_RUN) {
@@ -177,17 +195,8 @@ async function main() {
 
     const response = await messaging.sendEachForMulticast({
       tokens,
-      data: {
-        title,
-        body,
-        url: APP_URL,
-        tag: 'aperturalab-daily',
-      },
-      webpush: {
-        headers: {
-          Urgency: 'high',
-        },
-      },
+      data: { title, body, url: APP_URL, tag: 'aperturalab-daily' },
+      webpush: { headers: { Urgency: 'high' } },
     });
 
     const staleTokens = new Set();
@@ -205,13 +214,8 @@ async function main() {
     });
 
     const cleanedTokens = tokens.filter((t) => !staleTokens.has(t));
-    const updatePayload = {
-      fcmTokens: cleanedTokens,
-      updatedAt: Date.now(),
-    };
-    if (!FORCE_SEND) {
-      updatePayload.lastNotifiedDate = local.dateKey;
-    }
+    const updatePayload = { fcmTokens: cleanedTokens, updatedAt: Date.now() };
+    if (!FORCE_SEND) updatePayload.lastNotifiedDate = local.dateKey;
     await schedRef.update(updatePayload);
 
     if (response.successCount > 0) {
