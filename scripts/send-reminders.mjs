@@ -1,11 +1,28 @@
+/**
+ * AperturaLab — Free Background Push Reminder Dispatcher (Option B: GitHub Actions Cron + FCM)
+ *
+ * Runs every 15 minutes via `.github/workflows/push-reminders.yml` (100% free, no Blaze plan).
+ * Requires env var `FIREBASE_SERVICE_ACCOUNT` containing the Firebase Admin JSON credentials.
+ * Optional env vars:
+ *   - FORCE_SEND=1  (ignore time window & already-sent check to test delivery immediately)
+ *   - DRY_RUN=1     (evaluate matching users without sending FCM pushes)
+ */
 import admin from 'firebase-admin';
 
 const APP_URL = process.env.APP_URL || 'https://aperturalab-ajedrez.web.app/';
 const FORCE_SEND = process.env.FORCE_SEND === '1';
 const DRY_RUN = process.env.DRY_RUN === '1';
-const WINDOW_MINUTES = Number(process.env.WINDOW_MINUTES || 25);
+const WINDOW_MINUTES = Number(process.env.WINDOW_MINUTES || 90);
 
-const WEEKDAY_EN_MAP = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+const WEEKDAY_EN_MAP = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
 
 function getLocalParts(date, timezone) {
   let formatter;
@@ -45,10 +62,14 @@ function getLocalParts(date, timezone) {
 
 function initFirebaseAdmin() {
   const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
-  if (!raw) throw new Error('Falta la variable de entorno FIREBASE_SERVICE_ACCOUNT.');
+  if (!raw) {
+    throw new Error('Falta la variable de entorno FIREBASE_SERVICE_ACCOUNT.');
+  }
   const serviceAccount = JSON.parse(raw);
   if (!admin.apps.length) {
-    admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount),
+    });
   }
   return { db: admin.firestore(), messaging: admin.messaging() };
 }
@@ -56,6 +77,7 @@ function initFirebaseAdmin() {
 async function main() {
   const { db, messaging } = initFirebaseAdmin();
   const now = new Date();
+
   const userRefs = await db.collection('users').listDocuments();
   console.log(`[AperturaLab Push] Revisando ${userRefs.length} usuario(s) a las ${now.toISOString()}...`);
 
@@ -65,26 +87,54 @@ async function main() {
   for (const userRef of userRefs) {
     const schedRef = userRef.collection('meta').doc('schedule');
     const schedSnap = await schedRef.get();
-    if (!schedSnap.exists) continue;
+    if (!schedSnap.exists) {
+      console.log(`[Skip] ${userRef.id}: sin documento meta/schedule guardado aún.`);
+      continue;
+    }
 
     const schedule = schedSnap.data();
-    if (!schedule?.notificationsEnabled) continue;
+    if (!schedule?.notificationsEnabled) {
+      console.log(`[Skip] ${userRef.id}: notificationsEnabled=false`);
+      continue;
+    }
 
     const tokens = Array.isArray(schedule.fcmTokens)
       ? schedule.fcmTokens.filter((t) => typeof t === 'string' && t.length > 0)
       : [];
-    if (tokens.length === 0) continue;
+    if (tokens.length === 0) {
+      console.log(`[Skip] ${userRef.id}: sin fcmTokens registrados.`);
+      continue;
+    }
 
     const local = getLocalParts(now, schedule.timezone);
     const days = Array.isArray(schedule.days) ? schedule.days : [];
+    const localClock = `${String(local.hour).padStart(2, '0')}:${String(local.minute).padStart(2, '0')}`;
 
     if (!FORCE_SEND) {
-      if (!days.includes(local.dayOfWeek)) continue;
-      if (schedule.lastNotifiedDate === local.dateKey) continue;
+      if (!days.includes(local.dayOfWeek)) {
+        console.log(`[Skip] ${userRef.id}: día ${local.dayOfWeek} no está en [${days.join(',')}].`);
+        continue;
+      }
+      if (schedule.lastNotifiedDate === local.dateKey) {
+        console.log(`[Skip] ${userRef.id}: ya se notificó hoy (${local.dateKey}).`);
+        continue;
+      }
+
       const timeMatch = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(schedule.time || ''));
-      if (!timeMatch) continue;
-      const delta = local.hour * 60 + local.minute - (Number(timeMatch[1]) * 60 + Number(timeMatch[2]));
-      if (delta < 0 || delta >= WINDOW_MINUTES) continue;
+      if (!timeMatch) {
+        console.log(`[Skip] ${userRef.id}: hora inválida "${schedule.time}".`);
+        continue;
+      }
+
+      const targetMinutes = Number(timeMatch[1]) * 60 + Number(timeMatch[2]);
+      const currentMinutes = local.hour * 60 + local.minute;
+      const delta = currentMinutes - targetMinutes;
+      if (delta < 0 || delta >= WINDOW_MINUTES) {
+        console.log(
+          `[Skip] ${userRef.id}: hora local ${localClock} (${schedule.timezone}), programada ${schedule.time} (delta=${delta} min).`
+        );
+        continue;
+      }
     }
 
     const statsSnap = await userRef.collection('meta').doc('stats').get();
@@ -102,7 +152,10 @@ async function main() {
     const progSnap = await userRef.collection('progress').get();
     let hasMistakesGate = false;
     progSnap.forEach((docSnap) => {
-      if (docSnap.data()?.gateState?.mistakesGateActive) hasMistakesGate = true;
+      const p = docSnap.data();
+      if (p?.gateState?.mistakesGateActive) {
+        hasMistakesGate = true;
+      }
     });
 
     const streak = Number(stats?.currentStreak || 0);
@@ -118,20 +171,30 @@ async function main() {
     }
 
     if (DRY_RUN) {
-      console.log(`[DRY_RUN] ${userRef.id}: ${title} — ${body}`);
+      console.log(`[DRY_RUN] Enviaría a ${userRef.id} (${tokens.length} disp.): ${title} — ${body}`);
       continue;
     }
 
     const response = await messaging.sendEachForMulticast({
       tokens,
-      data: { title, body, url: APP_URL, tag: 'aperturalab-daily' },
-      webpush: { headers: { Urgency: 'high' } },
+      data: {
+        title,
+        body,
+        url: APP_URL,
+        tag: 'aperturalab-daily',
+      },
+      webpush: {
+        headers: {
+          Urgency: 'high',
+        },
+      },
     });
 
     const staleTokens = new Set();
     response.responses.forEach((res, idx) => {
       if (!res.success && res.error) {
         const code = res.error.code;
+        console.log(`[Error FCM] ${userRef.id} disp #${idx}: ${code} — ${res.error.message}`);
         if (
           code === 'messaging/registration-token-not-registered' ||
           code === 'messaging/invalid-registration-token'
@@ -141,17 +204,23 @@ async function main() {
       }
     });
 
-    await schedRef.update({
-      lastNotifiedDate: local.dateKey,
-      fcmTokens: tokens.filter((t) => !staleTokens.has(t)),
+    const cleanedTokens = tokens.filter((t) => !staleTokens.has(t));
+    const updatePayload = {
+      fcmTokens: cleanedTokens,
       updatedAt: Date.now(),
-    });
+    };
+    if (!FORCE_SEND) {
+      updatePayload.lastNotifiedDate = local.dateKey;
+    }
+    await schedRef.update(updatePayload);
 
     if (response.successCount > 0) {
       sentUsers++;
       sentDevices += response.successCount;
     }
-    console.log(`[Enviado] ${userRef.id}: ${response.successCount}/${tokens.length} disp.`);
+    console.log(
+      `[Enviado] ${userRef.id}: ${response.successCount}/${tokens.length} disp. (limpiados ${staleTokens.size} tokens viejos)`
+    );
   }
 
   console.log(`[AperturaLab Push] Finalizado: ${sentUsers} usuario(s), ${sentDevices} dispositivo(s).`);
